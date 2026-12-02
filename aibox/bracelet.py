@@ -65,11 +65,11 @@ class BraceletController:
         self.last_guide_ints = None
 
         # Tuning parameters (seconds)
-        # 3 pulses * 300ms = 0.9s; re-trigger at 0.85s stays under experiment.py's
+        # 5 pulses * 200ms = 1.0s; re-trigger at 1.0s stays under experiment.py's
         # SIGNAL_EPISODE_GAP_S = 1.0 so sustained move-back stays a single episode.
-        self.move_back_pulses = 3
-        self.move_back_period_ms = 300
-        self.move_back_cooldown_s = 0.85
+        self.move_back_pulses = 5
+        self.move_back_period_ms = 200
+        self.move_back_cooldown_s = 1.0
         self.move_back_min_hold_s = 0.40
         self.hand_loss_grace_s = 0.60
         self.guidance_interval_s = 0.08
