@@ -38,7 +38,7 @@ def connect_belt():
 
 class BraceletController:
 
-    def __init__(self, vibration_intensities = {'bottom': 50, 'top': 50, 'left': 50, 'right': 50}):
+    def __init__(self, vibration_intensities={'bottom': 50, 'top': 50, 'left': 50, 'right': 50}):
         self.vibration_intensities = vibration_intensities
         self.searching = False
         self.prev_hand = None
@@ -54,7 +54,108 @@ class BraceletController:
         self.navigation_time = 'NA'
         self.freezing_time = 'NA'
         self.grasping_time = 'NA'
+        self.last_search_cmd = 0.0
 
+        # Delay / BLE resilience state
+        self.state = 'idle'  # 'idle' | 'search' | 'guide' | 'move_back' | 'grasp'
+        self.move_back_until = 0.0
+        self.move_back_hold_until = 0.0
+        self.last_hand_seen_t = 0.0
+        self.last_guide_cmd_t = 0.0
+        self.last_guide_ints = None
+
+        # Tuning parameters (seconds)
+        # 5 pulses * 200ms = 1.0s; re-trigger at 1.0s stays under experiment.py's
+        # SIGNAL_EPISODE_GAP_S = 1.0 so sustained move-back stays a single episode.
+        self.move_back_pulses = 5
+        self.move_back_period_ms = 200
+        self.move_back_cooldown_s = 1.0
+        self.move_back_min_hold_s = 0.40
+        self.hand_loss_grace_s = 0.60
+        self.guidance_interval_s = 0.08
+        self.search_interval_s = 3.0
+
+    def _send_move_back(self, belt_controller, now):
+        if not (belt_controller and self.vibrate):
+            return
+        # Let the active move-back pulse burst play out instead of cancelling it every frame
+        if self.state == 'move_back' and now < self.move_back_until:
+            return
+
+        if self.state in ('guide', 'search'):
+            belt_controller.stop_vibration()
+
+        # Keep keyword args exact for experiment.py's gated_pulse move-back detector
+        belt_controller.send_pulse_command(
+            channel_index=1,
+            orientation_type=BeltOrientationType.BINARY_MASK,
+            orientation=0b101000,
+            intensity=30,
+            on_duration_ms=150,
+            pulse_period=self.move_back_period_ms,
+            pulse_iterations=self.move_back_pulses,
+            series_period=5000,
+            series_iterations=1,
+            timer_option=BeltVibrationTimerOption.RESET_TIMER,
+            exclusive_channel=False,
+            clear_other_channels=False,
+        )
+        self.state = 'move_back'
+        self.move_back_until = now + self.move_back_cooldown_s
+        self.move_back_hold_until = now + self.move_back_min_hold_s
+        self.last_guide_ints = None
+
+    def _send_guidance(self, belt_controller, now, right_int, left_int, top_int, bot_int):
+        if not (belt_controller and self.vibrate):
+            return
+
+        # Ignore brief ROI flicker immediately after triggering move-back
+        if self.state == 'move_back' and now < self.move_back_hold_until:
+            return
+
+        if self.state in ('move_back', 'search'):
+            belt_controller.stop_vibration()
+            self.last_guide_ints = None
+
+        ints = (int(right_int), int(left_int), int(top_int), int(bot_int))
+        if self.state == 'guide':
+            if now - self.last_guide_cmd_t < self.guidance_interval_s:
+                return
+            if self.last_guide_ints is not None and all(
+                abs(a - b) <= 2 for a, b in zip(ints, self.last_guide_ints)
+            ):
+                return
+
+        angles = (120, 45, 90, 60)
+        for ch, (intensity, angle) in enumerate(zip(ints, angles)):
+            belt_controller.send_vibration_command(
+                channel_index=ch,
+                pattern=BeltVibrationPattern.CONTINUOUS,
+                intensity=intensity,
+                orientation_type=BeltOrientationType.ANGLE,
+                orientation=angle,
+                pattern_iterations=None,
+                pattern_period=100,
+                pattern_start_time=0,
+                exclusive_channel=False,
+                clear_other_channels=False,
+            )
+
+        self.state = 'guide'
+        self.last_guide_cmd_t = now
+        self.last_guide_ints = ints
+
+    def _stop_if_active(self, belt_controller, now, next_state='idle', force=False):
+        if not (belt_controller and self.vibrate):
+            self.state = next_state
+            return
+        # Do not cut off an active move-back burst unless forced (e.g., grasp)
+        if not force and self.state == 'move_back' and now < self.move_back_until:
+            return
+        if self.state != 'idle' or force:
+            belt_controller.stop_vibration()
+        self.state = next_state
+        self.last_guide_ints = None
 
     def choose_detection(self, bboxes, previous_bbox=None, hand=False, w=1920, h=1080):
         """
@@ -83,12 +184,12 @@ class BraceletController:
 
                 # confidence score
                 confidence = bbox[6]  # in [0,1]
-                confidence_score = exponential_weight**confidence - 1  # exponential growth in [0,1], could also use np.exp() and normalize
+                confidence_score = exponential_weight**confidence - 1
 
                 # tracking score
                 current_track_id = bbox[4]
                 previous_track_id = previous_bbox[4] if previous_bbox is not None else -1
-                track_id_score = track_id_weight if current_track_id == previous_track_id else 1  # 1|ꝏ
+                track_id_score = track_id_weight if current_track_id == previous_track_id else 1
 
                 # distance score
                 if previous_bbox is None:
@@ -102,11 +203,6 @@ class BraceletController:
 
                 # total score
                 score = track_id_score * confidence_score * distance_inverted
-
-                # Possible scores:
-                # ꝏ -- same trackingID
-                # 100 -- different trackingID, matching BBs (max. 1px deviation), conf=1
-                # [0,1] -- different trackingID, BBs distance in [1., sqrt(w^2*h^2)], conf=1
                 candidates.append(score)
 
             else:
@@ -119,7 +215,6 @@ class BraceletController:
         else:
             return bboxes[np.argmax(candidates)] if len(candidates) else None
 
-
     def get_bb_bounds(self, BB):
 
         BB_x, BB_y, BB_w, BB_h = BB[:4]
@@ -128,11 +223,10 @@ class BraceletController:
         BB_left = BB_x - BB_w // 2
         BB_top = BB_y - BB_h // 2
         BB_bottom = BB_y + BB_h // 2
-        
+
         return BB_right, BB_left, BB_top, BB_bottom
 
-
-    def get_intensity(self, handBB, targetBB, vibration_intensities, depth_img = None):
+    def get_intensity(self, handBB, targetBB, vibration_intensities, depth_img=None):
         """
         Calculate the vibration intensities for a wearable device based on the relative position and depth of the hand and target bounding boxes.
 
@@ -157,10 +251,14 @@ class BraceletController:
         top_intensity = 0
         bottom_intensity = 0
 
-        max_bottom_intensity, max_top_intensity, max_left_intensity, max_right_intensity = vibration_intensities["bottom"], vibration_intensities["top"], vibration_intensities["left"], vibration_intensities["right"]
+        max_bottom_intensity, max_top_intensity, max_left_intensity, max_right_intensity = (
+            vibration_intensities["bottom"],
+            vibration_intensities["top"],
+            vibration_intensities["left"],
+            vibration_intensities["right"],
+        )
 
-        # Calculate motor intensities based on the angle
-        # Octants
+        # Calculate motor intensities based on the angle (Octants)
         if 0 <= angle < 45:
             right_intensity = max_right_intensity
             top_intensity = (angle - 0) / 45 * max_top_intensity
@@ -198,81 +296,15 @@ class BraceletController:
             bottom_intensity = (360 - angle) / 45 * max_bottom_intensity
             right_intensity = max_right_intensity
 
-        '''
-        # Quadrants
-        if 0 <= angle < 90:
-            right_intensity = (90 - angle) / 90 * max_right_intensity
-            top_intensity = angle / 90 * max_top_intensity
-        elif 90 <= angle < 180:
-            top_intensity = (180 - angle) / 90 * max_top_intensity
-            left_intensity = (angle - 90) / 90 * max_left_intensity
-        elif 180 <= angle < 270:
-            left_intensity = (270 - angle) / 90 * max_left_intensity
-            bottom_intensity = (angle - 180) / 90 * max_bottom_intensity
-        elif 270 <= angle < 360:
-            bottom_intensity = (360 - angle) / 90 * max_bottom_intensity
-            right_intensity = (angle - 270) / 90 * max_right_intensity
-        '''
-
         return int(right_intensity), int(left_intensity), int(top_intensity), int(bottom_intensity), 50
-
-        # front / back motor (depth), currently it is used for grasping signal until front motor is added
-        # If there is an anything between hand and target that can be hit (depth smaller than depth of both target and image) - move backwards
-        hand_right, hand_left, hand_top, hand_bottom = self.get_bb_bounds(handBB)
-        target_right, target_left, target_top, target_bottom = self.get_bb_bounds(targetBB)
-
-        roi_x_min, roi_x_max, roi_y_min, roi_y_max = int(min(hand_right, target_right)), int(max(hand_left, target_left)), int(min(hand_top, target_top)), int(max(hand_bottom, target_bottom))
-
-        if depth_img is not None:
-            roi = depth_img[roi_y_min:roi_y_max, roi_x_min:roi_x_max]
-            try:
-                max_depth = np.max(roi)
-            except ValueError:
-                max_depth = -1
-
-        baseline_depth_intensity = max(vibration_intensities.values())
-
-        if max_depth < handBB[7]:
-            depth_intensity = round(-baseline_depth_intensity / 5) * 5
-
-        # Otherwise check if hand is closer or further than the target and set depth intensity accordingly
-        else:
-            depth_distance = handBB[7] - targetBB[7]
-            if isinstance(depth_distance, (int, float, np.integer, np.floating)) and not (np.isnan(depth_distance)):
-                if depth_distance > 0:  # move forward
-                    depth_intensity = min(int(10000 / depth_distance), baseline_depth_intensity)  # d<=10 -> 100, d=1000 -> 10
-                elif depth_distance < 0:  # move backwards
-                    depth_intensity = max(int(10000 / depth_distance), -baseline_depth_intensity)  # d<=10 -> -100, d=1000 -> -10
-                depth_intensity = round(depth_intensity / 5) * 5  # steps in 5, so users can feel the change (can be replaced by a calibration value later for personalization)
-            else:
-                depth_intensity = 0  # placeholder
-
-        return int(right_intensity), int(left_intensity), int(top_intensity), int(bottom_intensity), depth_intensity
-
 
     def check_overlap(self, handBB, targetBB, frozen=False):
         """
         Check if the bounding box (BB) of the hand overlaps with the target bounding box.
-
-        Args:
-            handBB (tuple): A tuple containing the x, y coordinates, width, and height of the hand bounding box.
-            targetBB (tuple): A tuple containing the x, y coordinates, width, and height of the target bounding box.
-            frozen (bool, optional): A flag indicating whether the target bounding box size should remain frozen. Defaults to False.
-
-        Returns:
-            tuple: A tuple containing:
-                - bool: True if the center of the hand is inside the target bounding box, otherwise False.
-                - int: The x coordinate of the target bounding box.
-                - int: The y coordinate of the target bounding box.
-                - int: The width of the target bounding box.
-                - int: The height of the target bounding box.
-                - bool: The updated frozen flag indicating whether the target bounding box size should remain frozen.
         """
-        # Get BB information
         hand_x, hand_y, hand_w, hand_h = handBB[:4]
         target_x, target_y, target_w, target_h = targetBB[:4]
 
-        # Calculate BB bounds to check for overlap
         hand_right = hand_x + hand_w // 2
         hand_left = hand_x - hand_w // 2
         hand_top = hand_y - hand_h // 2
@@ -283,7 +315,6 @@ class BraceletController:
         target_top = target_y - target_h // 2
         target_bottom = target_y + target_h // 2
 
-        # all cases of touching any side + handBB inside targetBB
         touched_left = hand_right >= target_left and hand_left <= target_left and hand_top <= target_bottom and hand_bottom >= target_top
         touched_right = hand_left <= target_right and hand_right >= target_right and hand_top <= target_bottom and hand_bottom >= target_top
         touched_top = hand_bottom >= target_top and hand_top <= target_top and hand_right >= target_left and hand_left <= target_right
@@ -291,91 +322,61 @@ class BraceletController:
         self.is_inside = hand_left >= target_left and hand_right <= target_right and hand_top >= target_top and hand_bottom <= target_bottom
         self.is_touched = touched_left or touched_right or touched_top or touched_bottom
 
-        # If both BBs touch, keep frozen targetBB size
         if self.is_touched or self.is_inside:
             frozen = True
-            # only if the center of the hand is in the targetBB send the grasp signal
             if (target_left <= hand_x <= target_right) and (target_top <= hand_y <= target_bottom):
                 return True, target_x, target_y, target_w, target_h, frozen
             else:
                 return False, target_x, target_y, target_w, target_h, frozen
-        # Else, update targetBB size
         else:
             frozen = False
             return False, target_x, target_y, target_w, target_h, frozen
 
-
     def navigate_hand(self, belt_controller, bboxes, target_cls: str, hand_clss: list, depth_img, vibration_intensities=None, metric=False):
-        """ 
+        """
         Function that navigates the hand to the target object. Handles cases when either hand or target is not detected.
-
-        Args:
-            belt_controller: belt controller object
-            bboxes: object detections in current frame
-            target_cls: the target object ID
-            hand_clss: list of hand IDs
-            depth_img: depth map of the currently processed frame
-            vibration_intensities: intensitites of vibrations for each separate bracelet motor (range: 0 - 100)#
-            mode: guiding algorithm selection, options: grasping, depth_navigation
-
-        Returns:
-            overlapping: information whether hand and target BBs are overlapping
-            frozen_target: frozen target BB (updated up until occlusion of hand and target occurs)
         """
         if vibration_intensities is None:
             vibration_intensities = self.vibration_intensities
 
+        now = time.time()
         overlapping = False
 
-        # Search for object and hand with the highest prediction confidence
-        ## Filter for hand detections
+        # Filter for hand detections
         bboxes_hands = [detection for detection in bboxes if detection[5] in hand_clss]
         hand = self.choose_detection(bboxes_hands, self.prev_hand, hand=True)
         self.prev_hand = hand
 
-        ## Filter for target detections
+        # Filter for target detections
         bboxes_objects = [detection for detection in bboxes if detection[5] == target_cls]
         target = self.choose_detection(bboxes_objects, self.prev_target, hand=False)
         self.prev_target = target
+
+        if hand is not None:
+            self.last_hand_seen_t = now
 
         if hand is not None and target is not None:
 
             # Save navigation start timestamp
             if self.navigation_time is None:
-                self.navigation_time = time.time()
-            # Get varying vibration intensities depending on angle from hand to target
+                self.navigation_time = now
+
             # Navigation without depth map
             if depth_img is None:
-
                 if self.obstacle_target is not None and self.obstacle_target != target[:2]:
                     if self.roi_min_y > 5:
-                        right_int, left_int, top_int, bot_int, depth_int = self.get_intensity(hand, self.obstacle_target, vibration_intensities, depth_img)
-                        #print(f'get_intensity: {time.time() - timer}')
+                        right_int, left_int, top_int, bot_int, depth_int = self.get_intensity(
+                            hand, self.obstacle_target, vibration_intensities, depth_img
+                        )
                     else:
                         print('Move back!')
                         self.searching = True
-
-                        if belt_controller and self.vibrate:
-                            belt_controller.stop_vibration()
-                            belt_controller.send_pulse_command(
-                                channel_index=1,
-                                orientation_type=BeltOrientationType.BINARY_MASK,
-                                orientation=0b101000,
-                                intensity=30,
-                                on_duration_ms=150,
-                                pulse_period=300,
-                                pulse_iterations=5,
-                                series_period=5000,
-                                series_iterations=1,
-                                timer_option=BeltVibrationTimerOption.RESET_TIMER,
-                                exclusive_channel=False,
-                                clear_other_channels=False
-                            )
-
+                        self._send_move_back(belt_controller, now)
                         return False, None
-                    
                 else:
-                    right_int, left_int, top_int, bot_int, depth_int = self.get_intensity(hand, target, vibration_intensities)
+                    right_int, left_int, top_int, bot_int, depth_int = self.get_intensity(
+                        hand, target, vibration_intensities
+                    )
 
             # Navigation with depth map
             else:
@@ -384,87 +385,52 @@ class BraceletController:
 
                 if not obstacles_between_hand_and_target:
                     self.obstacle_target = None
-                    right_int, left_int, top_int, bot_int, depth_int = self.get_intensity(hand, target, vibration_intensities)
+                    right_int, left_int, top_int, bot_int, depth_int = self.get_intensity(
+                        hand, target, vibration_intensities
+                    )
                 else:
                     self.obstacle_target, self.roi_min_y = find_obstacle_target_point(hand, target, obstacles_mask)
                     if self.roi_min_y > 5:
-                        right_int, left_int, top_int, bot_int, depth_int = self.get_intensity(hand, self.obstacle_target, vibration_intensities, depth_img)
+                        right_int, left_int, top_int, bot_int, depth_int = self.get_intensity(
+                            hand, self.obstacle_target, vibration_intensities, depth_img
+                        )
                     else:
                         print('Move back!')
                         self.searching = True
-
-                        if belt_controller and self.vibrate:
-                            belt_controller.stop_vibration()
-                            belt_controller.send_pulse_command(
-                                channel_index=1,
-                                orientation_type=BeltOrientationType.BINARY_MASK,
-                                orientation=0b101000,
-                                intensity=30,
-                                on_duration_ms=150,
-                                pulse_period=300,
-                                pulse_iterations=5,
-                                series_period=5000,
-                                series_iterations=1,
-                                timer_option=BeltVibrationTimerOption.RESET_TIMER,
-                                exclusive_channel=False,
-                                clear_other_channels=False
-                            )
-
+                        self._send_move_back(belt_controller, now)
                         return False, None
-                        #right_int, left_int, top_int, bot_int, depth_int = self.get_intensity(hand, obstacle_target, vibration_intensities, depth_img)
 
-            # Check whether the hand is overlapping the target and freeze targetBB size if necessary (to avoid BB shrinking on occlusion)
+            # Check whether the hand is overlapping the target and freeze targetBB size if necessary
             frozenBB = [self.frozen_x, self.frozen_y, self.frozen_w, self.frozen_h]
             frozen_target = target
 
             if not self.frozen:
-                overlapping, self.frozen_x, self.frozen_y, self.frozen_w, self.frozen_h, self.frozen = self.check_overlap(hand, target, self.frozen)
+                overlapping, self.frozen_x, self.frozen_y, self.frozen_w, self.frozen_h, self.frozen = self.check_overlap(
+                    hand, target, self.frozen
+                )
             elif self.frozen:
-                self.freezing_time = time.time()
-                overlapping, self.frozen_x, self.frozen_y, self.frozen_w, self.frozen_h, self.frozen = self.check_overlap(hand, frozenBB, self.frozen)
+                self.freezing_time = now
+                overlapping, self.frozen_x, self.frozen_y, self.frozen_w, self.frozen_h, self.frozen = self.check_overlap(
+                    hand, frozenBB, self.frozen
+                )
                 frozen_target[:4] = frozenBB
-
-            # Move backwards if there is obstacle between hand and target (only used with depth map)
-            '''
-            if depth_int == -1:
-                print('Move back!')
-                self.searching = True
-
-                if belt_controller and self.vibrate:
-                    belt_controller.stop_vibration()
-                    belt_controller.send_pulse_command(
-                        channel_index=1,
-                        orientation_type=BeltOrientationType.BINARY_MASK,
-                        orientation=0b101000,
-                        intensity=50,
-                        on_duration_ms=150,
-                        pulse_period=500,
-                        pulse_iterations=5,
-                        series_period=5000,
-                        series_iterations=1,
-                        timer_option=BeltVibrationTimerOption.RESET_TIMER,
-                        exclusive_channel=False,
-                        clear_other_channels=False
-                    )
-
-                print('MOVE BACK')
-                return overlapping, frozen_target
-            '''
 
         elif hand is None:
             frozen_target = None
-            self.frozen = False
-            self.is_inside = False
-            self.is_touched = False
-            if belt_controller and self.vibrate:
-                belt_controller.stop_vibration()
+            # Keep frozen state and avoid stopping vibration during brief post-delay dropouts
+            if self.last_hand_seen_t == 0.0 or (now - self.last_hand_seen_t > self.hand_loss_grace_s):
+                self.frozen = False
+                self.is_inside = False
+                self.is_touched = False
+                if target is None:
+                    self._stop_if_active(belt_controller, now, next_state='idle')
 
         # 1. Grasping
         if overlapping:
-            self.grasping_time = time.time()
+            self.grasping_time = now
             self.searching = True
             if belt_controller and self.vibrate:
-                belt_controller.stop_vibration()
+                self._stop_if_active(belt_controller, now, next_state='grasp', force=True)
                 belt_controller.send_pulse_command(
                     channel_index=1,
                     orientation_type=BeltOrientationType.BINARY_MASK,
@@ -477,7 +443,7 @@ class BraceletController:
                     series_iterations=1,
                     timer_option=BeltVibrationTimerOption.RESET_TIMER,
                     exclusive_channel=False,
-                    clear_other_channels=False
+                    clear_other_channels=False,
                 )
                 self.vibrate = False
                 self.prev_target = None
@@ -488,64 +454,24 @@ class BraceletController:
         # 2. Guidance
         if hand is not None and target is not None:
             self.searching = True
-
-            if belt_controller and self.vibrate:
-                belt_controller.send_vibration_command(
-                    channel_index=0,
-                    pattern=BeltVibrationPattern.CONTINUOUS,
-                    intensity=right_int,
-                    orientation_type=BeltOrientationType.ANGLE,
-                    orientation=120,
-                    pattern_iterations=None,
-                    pattern_period=100,
-                    pattern_start_time=0,
-                    exclusive_channel=False,
-                    clear_other_channels=False
-                )
-                belt_controller.send_vibration_command(
-                    channel_index=1,
-                    pattern=BeltVibrationPattern.CONTINUOUS,
-                    intensity=left_int,
-                    orientation_type=BeltOrientationType.ANGLE,
-                    orientation=45,
-                    pattern_iterations=None,
-                    pattern_period=100,
-                    pattern_start_time=0,
-                    exclusive_channel=False,
-                    clear_other_channels=False
-                )
-                belt_controller.send_vibration_command(
-                    channel_index=2,
-                    pattern=BeltVibrationPattern.CONTINUOUS,
-                    intensity=top_int,
-                    orientation_type=BeltOrientationType.ANGLE,
-                    orientation=90,
-                    pattern_iterations=None,
-                    pattern_period=100,
-                    pattern_start_time=0,
-                    exclusive_channel=False,
-                    clear_other_channels=False
-                )
-                belt_controller.send_vibration_command(
-                    channel_index=3,
-                    pattern=BeltVibrationPattern.CONTINUOUS,
-                    intensity=bot_int,
-                    orientation_type=BeltOrientationType.ANGLE,
-                    orientation=60,
-                    pattern_iterations=None,
-                    pattern_period=100,
-                    pattern_start_time=0,
-                    exclusive_channel=False,
-                    clear_other_channels=False
-                )
+            self._send_guidance(belt_controller, now, right_int, left_int, top_int, bot_int)
             return overlapping, frozen_target
 
         # 3. Target is located and hand can be moved into the frame
         if target is not None:
-            self.timer += 1
-            if belt_controller and self.vibrate and self.searching:
+            # Wait out short hand-detection dropouts and active move-back bursts before searching
+            if self.last_hand_seen_t > 0.0 and (now - self.last_hand_seen_t <= self.hand_loss_grace_s):
+                return overlapping, target
+            if self.state == 'move_back' and now < self.move_back_until:
+                return overlapping, target
+
+            if belt_controller and self.vibrate and (
+                self.state != 'search' or now - self.last_search_cmd >= self.search_interval_s
+            ):
                 self.searching = False
-                belt_controller.stop_vibration()
+                self.last_search_cmd = now
+                if self.state != 'idle':
+                    belt_controller.stop_vibration()
                 belt_controller.send_pulse_command(
                     channel_index=0,
                     orientation_type=BeltOrientationType.ANGLE,
@@ -558,18 +484,14 @@ class BraceletController:
                     series_iterations=1,
                     timer_option=BeltVibrationTimerOption.RESET_TIMER,
                     exclusive_channel=False,
-                    clear_other_channels=False
+                    clear_other_channels=False,
                 )
-            # reset searching flag to send command again
-            if self.timer >= 50:
-                self.searching = True
-                self.timer = 0
+                self.state = 'search'
+                self.last_guide_ints = None
             return overlapping, target
 
-        # 4. Target is not in the frame yet.
+        # 4. Target is not in the frame yet
         else:
-            self.timer = 0
             self.searching = True
-            if belt_controller and self.vibrate:
-                belt_controller.stop_vibration()
+            self._stop_if_active(belt_controller, now, next_state='idle')
             return overlapping, None
