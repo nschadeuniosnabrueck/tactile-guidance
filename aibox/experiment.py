@@ -66,7 +66,7 @@ SCRIPT_VERSION = "belt-gate-move-back"
 MOVE_BACK_MIN_S = 0.5                 # detector-based move-back shorter than this is flicker
 MOVE_BACK_CHANNEL = 1                 # must match bracelet.py move-back pulse
 MOVE_BACK_ORIENTATION = 0b101000      # must match bracelet.py move-back pulse
-SIGNAL_EPISODE_GAP_S = 1.0            # gap that splits move-back pulses into separate episodes
+SIGNAL_EPISODE_GAP_S = 2.0            # gap that splits move-back pulses into separate episodes
 
 
 # xformers shim: UniDepth (V1 and V2 DepthHead) imports
