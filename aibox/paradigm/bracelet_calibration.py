@@ -1,18 +1,20 @@
 import sys
 import os
-
-# Use the project file packages instead of the conda packages, i.e. add to system path for import
-parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-sys.path.append(parent_dir)
-
-from pynput import keyboard as kb
 import time
 import json
-from pybelt.belt_controller import (BeltOrientationType, BeltVibrationPattern)
+import argparse
+from pathlib import Path
+
+# Setup project import path
+parent_dir = Path(__file__).resolve().parent.parent
+sys.path.append(str(parent_dir))
+
+from pynput import keyboard as kb
+from pybelt.belt_controller import BeltOrientationType, BeltVibrationPattern
 from bracelet import connect_belt
 from controller import close_app
-import argparse
 
+# Thread-safe key tracker
 _pressed = set()
 
 def _on_press(key):
@@ -21,106 +23,134 @@ def _on_press(key):
 def _on_release(key):
     _pressed.discard(key)
 
-kb.Listener(on_press=_on_press, on_release=_on_release, daemon=True).start()
+# Daemon keyboard listener
+listener = kb.Listener(on_press=_on_press, on_release=_on_release, daemon=True)
+listener.start()
 
 def is_pressed(name):
+    """Check whether a key is currently held down (handles case insensitivity)."""
     if len(name) == 1:
-        return kb.KeyCode.from_char(name) in _pressed
-    return getattr(kb.Key, name) in _pressed   # "enter", "space", "esc", "up", ...
+        # Check both lower and upper case (handles CapsLock / Shift)
+        char_lower = kb.KeyCode.from_char(name.lower())
+        char_upper = kb.KeyCode.from_char(name.upper())
+        return char_lower in _pressed or char_upper in _pressed
+    return getattr(kb.Key, name, None) in _pressed
 
+def wait_for_release(name, timeout=2.0):
+    """Wait until a specific key is completely released to prevent key bleed into next step."""
+    start = time.time()
+    while is_pressed(name):
+        time.sleep(0.02)
+        if time.time() - start > timeout:
+            break
 
-def calibrate_intensity(direction):
+def calibrate_intensity(belt_controller, direction):
     """
-    Calibrates the vibration intensity of a belt based on user input.
-    This function sends continuous vibration commands to a belt controller
-    and allows the user to adjust the intensity [5,100] using keyboard inputs (+/-5).
-    The function runs in a loop until the experimenter confirms the calibration ('y').
-
-    Args:
-        direction (str): The direction for which the belt should vibrate.
-                     Must be one of 'bottom', 'top', 'left', or 'right'.
-    
-    Returns:
-        intensity: The final calibrated intensity value.
+    Calibrates vibration intensity for a given direction.
+    Only sends commands to the belt when the intensity actually changes.
     """
-    intensity = 5 # initial value
-    orientation_mapping = {"bottom": 60,
-                           "top": 90,
-                           "left": 120,
-                           "right": 45}
+    intensity = 5  # Initial intensity
+    orientation_mapping = {
+        "bottom": 60,
+        "top": 90,
+        "left": 120,
+        "right": 45
+    }
     orientation = orientation_mapping[direction]
 
-    while True:
+    def update_vibration(target_intensity):
         if belt_controller:
             belt_controller.send_vibration_command(
                 channel_index=0,
                 pattern=BeltVibrationPattern.CONTINUOUS,
-                intensity=intensity,
+                intensity=target_intensity,
                 orientation_type=BeltOrientationType.ANGLE,
-                orientation=orientation,  # down
+                orientation=orientation,
                 pattern_iterations=None,
                 pattern_period=500,
                 pattern_start_time=0,
                 exclusive_channel=False,
                 clear_other_channels=False
             )
-        print(f'Vibrating at intensity {intensity}.')
 
-        if is_pressed('up') and intensity < 100:
-            intensity += 5
-            time.sleep(0.1)
-        elif is_pressed('down') and intensity > 5: # no reason to vibrate with intensity of 0
-            intensity -= 5
-            time.sleep(0.1)
-        elif is_pressed('y'):
+    print(f"\n--- Calibrating direction: {direction.upper()} (Angle {orientation}°) ---")
+    print("Controls: [UP] Increase (+5) | [DOWN] Decrease (-5) | [Y] Confirm & Next")
+
+    # Send vibration once at the start of calibration
+    update_vibration(intensity)
+    print(f"Current intensity: {intensity}%")
+
+    try:
+        while True:
+            changed = False
+
+            if is_pressed('up') and intensity < 100:
+                intensity = min(100, intensity + 5)
+                changed = True
+            elif is_pressed('down') and intensity > 5:
+                intensity = max(5, intensity - 5)
+                changed = True
+            elif is_pressed('y'):
+                print(f"Confirmed {direction} at intensity: {intensity}%")
+                if belt_controller:
+                    belt_controller.stop_vibration()
+                wait_for_release('y')  # Prevent skipping the next direction immediately
+                time.sleep(0.3)
+                return intensity
+
+            if changed:
+                print(f"Current intensity: {intensity}%")
+                update_vibration(intensity)
+                # Debounce delay so holding the key steps smoothly (~5 adjustments/sec)
+                time.sleep(0.18)
+            else:
+                # Idle delay: keeps CPU usage at ~0% and keeps the loop from spinning
+                time.sleep(0.03)
+
+    except Exception as e:
+        if belt_controller:
             belt_controller.stop_vibration()
-            time.sleep(1)
-            return intensity
+        raise e
 
 
 if __name__ == '__main__':
-
-    parser = argparse.ArgumentParser(description="Argument parser for participant number.")
-    
-    # Add arguments
-    parser.add_argument(
-        "-p", "--participant",
-        type=int,
-        required=True,
-        help="Participant number (randomize manually before)."
-    )
-
+    parser = argparse.ArgumentParser(description="Bracelet Intensity Calibration.")
+    parser.add_argument("-p", "--participant", type=int, required=True, help="Participant ID number.")
     args = parser.parse_args()
-    participant = args.participant
-    output_path = str(parent_dir) + '/results/calibration/'
 
-    if not os.path.exists(output_path):
-        os.makedirs(output_path)
-    
-    # Connect the bracelet
+    output_dir = parent_dir / "results" / "calibration"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_file = output_dir / f"calibration_participant_{args.participant}.json"
+
+    # Connect to belt
     connection_check, belt_controller = connect_belt()
-    if connection_check:
-        print('Bracelet connection successful.')
-    else:
-        print('Error connecting bracelet. Aborting.')
-        sys.exit()
+    if not connection_check or not belt_controller:
+        print("Error: Could not connect to bracelet. Aborting.")
+        sys.exit(1)
 
+    print("Bracelet connection successful.")
     directions = ["bottom", "top", "left", "right"]
-    output = {}
+    results = {}
 
     try:
-        # Calibrate bracelet for each direction
-        for motor_direction in directions:
-            motor_intensity = calibrate_intensity(motor_direction)
-            print(f"Direction: {motor_direction}, intensity: {motor_intensity}")
-            output[motor_direction] = motor_intensity
+        for direction in directions:
+            results[direction] = calibrate_intensity(belt_controller, direction)
 
-        # Save the calibration results after experimenter confirmation
-        with open(output_path + f"calibration_participant_{participant}.json", "w") as json_file:
-            json.dump(output, json_file)
+        # Save output
+        with open(output_file, "w", encoding="utf-8") as f:
+            json.dump(results, f, indent=4)
+        print(f"\nCalibration saved successfully to: {output_file}")
 
     except KeyboardInterrupt:
+        print("\nCalibration aborted by user.")
+    except Exception as err:
+        print(f"\nUnexpected error during calibration: {err}")
+    finally:
+        # Guaranteed cleanup regardless of crashes or early exits
+        print("Stopping belt and closing connection...")
+        try:
+            if belt_controller:
+                belt_controller.stop_vibration()
+        except Exception:
+            pass
         close_app(belt_controller)
-    
-    # In the end, close all processes
-    close_app(belt_controller)
